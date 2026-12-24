@@ -43,7 +43,6 @@ Signifer will write what it found for every click there.
 ## Known limitations
 
 - In Chromium-based apps, a click below the last line of a multi-line text field shows no flag.
-- The exe itself has the default Windows icon.
 
 ## License
 
@@ -52,4 +51,5 @@ forks of it for any noncommercial purpose. Selling it, or a fork of it, is not a
 
 The tray icon is `keyboard_layout_float` from
 [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft,
-MIT License (`assets/FLUENT-ICONS-LICENSE.txt`).
+MIT License (`assets/FLUENT-ICONS-LICENSE.txt`). The same icon is embedded in the exe
+(`assets/signifer.ico`, written into the exe by `build.rs`, no resource compiler needed).
