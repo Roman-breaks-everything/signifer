@@ -1,1 +1,55 @@
-# signifer
+# Signifer
+
+A tiny Windows utility that shows the current keyboard layout as a flag next to the mouse
+pointer when you click into a text field. The flag follows the pointer and disappears after
+a moment.
+
+Written in Rust on top of Win32, no frameworks: one small exe, about 2 MB of memory.
+
+## What it does
+
+- **Flag at the pointer.** Click into a text field and a small flag of the current layout
+  appears next to the mouse pointer: the Russian tricolour, the US flag for English (US),
+  a grey tag with a two-letter code for any other language. If you switch the layout
+  while the flag is visible, it updates as soon as the mouse moves.
+- **Only where you can type.** No flag on buttons, links, icons, folders, menus, read-only
+  text or file names in Explorer. The check uses the pointer shape, the text caret and
+  accessibility (MSAA) info about the element under the click. It works in classic Windows
+  apps, browsers and Electron apps (VS Code, Slack, Telegram Desktop).
+- **Not when you select text.** No flag on drag-selection, double or triple click, or
+  Shift+click.
+- **Settings window** (left-click the tray icon): flag size, how long the flag stays on
+  screen, and where it appears around the pointer (8 positions). Changes are saved right
+  away; Esc closes the window. Light and dark theme follow Windows.
+- **Tray icon** follows the taskbar theme. Right-click it for Settings and Exit.
+
+Settings are stored in `%APPDATA%\signifer\settings.ini`.
+
+## Build
+
+You need Rust with the `stable-x86_64-pc-windows-gnu` toolchain (via rustup).
+
+```powershell
+.\build.ps1
+```
+
+After building, `build.ps1` closes the running copy, copies `signifer.exe` to the project
+root and starts it. The `target` folder is only needed for building. To start Signifer with
+Windows, put a shortcut to `signifer.exe` into the Startup folder (`Win+R` → `shell:startup`).
+
+To debug the field detection, set the `SIGNIFER_LOG` environment variable to a file path:
+Signifer will write what it found for every click there.
+
+## Known limitations
+
+- In Chromium-based apps, a click below the last line of a multi-line text field shows no flag.
+- The exe itself has the default Windows icon.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md). You may use, change and share Signifer and
+forks of it for any noncommercial purpose. Selling it, or a fork of it, is not allowed.
+
+The tray icon is `keyboard_layout_float` from
+[Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft,
+MIT License (`assets/FLUENT-ICONS-LICENSE.txt`).
