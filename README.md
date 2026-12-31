@@ -6,7 +6,7 @@ Click into a text field, and the current keyboard language appears next to the m
 - Only where you can type: nothing on buttons, links or icons, and nothing when you select text.
 - One exe, no installer, about 2 MB of memory.
 
-**[Download signifer.exe](https://github.com/Roman-breaks-everything/signifer/releases/latest)** · Windows 10, 64-bit · free for noncommercial use · settings in Russian for now
+**[Download signifer.exe](https://github.com/Roman-breaks-everything/signifer/releases/latest)** · Windows 10, 64-bit · free for noncommercial use · English and Russian
 
 ![Signifer: click into a text field, the layout flag appears next to the pointer](docs/signifer.gif)
 
@@ -25,8 +25,11 @@ Written in Rust on top of Win32, no frameworks: one small exe, about 2 MB of mem
 - **Not when you select text.** No flag on drag-selection, double or triple click, or
   Shift+click.
 - **Settings window** (left-click the tray icon): flag size, how long the flag stays on
-  screen, and where it appears around the pointer (8 positions). Changes are saved right
-  away; Esc closes the window. Light and dark theme follow Windows.
+  screen, where it appears around the pointer (8 positions) and the interface language.
+  Changes take effect when you click Save; Esc closes the window without saving. Light and
+  dark theme follow Windows.
+- **English and Russian interface.** By default Signifer uses the Windows display language;
+  pick English or Russian in the settings window to change it.
 - **Tray icon** follows the taskbar theme. Right-click it for Settings and Exit.
 
 Settings are stored in `%APPDATA%\signifer\settings.ini`.
