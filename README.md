@@ -1,6 +1,6 @@
 # Signifer: keyboard layout indicator for Windows
 
-Click into a text field, and the current keyboard language appears next to the mouse pointer, before you type the first letter. It follows the pointer and disappears after a moment.
+Signifer shows the current keyboard layout next to the mouse pointer when you click into a text field, before you type the first letter. It follows the pointer and disappears after a moment.
 
 - A flag for English (US) and Russian, a two-letter code for any other language.
 - Only where you can type: nothing on buttons, links or icons, and nothing when you select text.
