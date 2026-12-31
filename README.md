@@ -3,6 +3,8 @@
 Click into a text field and Signifer shows the current input language next to the mouse pointer, so
 you see it before you start typing. The flag follows the pointer and disappears after a moment.
 
+![Signifer: click into a text field, the layout flag appears next to the pointer](docs/signifer.gif)
+
 Written in Rust on top of Win32, no frameworks: one small exe, about 2 MB of memory.
 
 The settings window and the tray menu are in Russian for now.
@@ -25,6 +27,23 @@ The settings window and the tray menu are in Russian for now.
 - **Tray icon** follows the taskbar theme. Right-click it for Settings and Exit.
 
 Settings are stored in `%APPDATA%\signifer\settings.ini`.
+
+## Install
+
+1. Download `signifer.exe` from the
+   [latest release](https://github.com/Roman-breaks-everything/signifer/releases/latest).
+2. Put it into any folder, for example `%LOCALAPPDATA%\Programs\Signifer`, and run it.
+   There is no installer and nothing else to install: it is a single exe. A keyboard icon
+   appears in the tray.
+
+Requirements: Windows 10 x64. Tested on Windows 10 22H2.
+
+**Windows warning.** The exe is not code-signed, so on the first run Windows may warn you:
+- "Windows protected your PC" (SmartScreen): click **More info**, then **Run anyway**.
+- "The publisher could not be verified": click **Run**.
+
+**Start with Windows.** Press `Win+R`, type `shell:startup` and put a shortcut to
+`signifer.exe` into the folder that opens.
 
 ## Build
 
