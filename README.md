@@ -66,10 +66,6 @@ Windows, put a shortcut to `signifer.exe` into the Startup folder (`Win+R` → `
 To debug the field detection, set the `SIGNIFER_LOG` environment variable to a file path:
 Signifer will write what it found for every click there.
 
-## Known limitations
-
-- In Chromium-based apps, a click below the last line of a multi-line text field shows no flag.
-
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md). You may use, change and share Signifer and
