@@ -1,12 +1,13 @@
-# Signifer
+# Signifer: keyboard layout indicator for Windows
 
-A tiny Windows utility that shows the current keyboard layout as a flag next to the mouse
-pointer when you click into a text field. The flag follows the pointer and disappears after
-a moment.
+Click into a text field and Signifer shows the current input language next to the mouse pointer, so
+you see it before you start typing. The flag follows the pointer and disappears after a moment.
 
 Written in Rust on top of Win32, no frameworks: one small exe, about 2 MB of memory.
 
-## What it does
+The settings window and the tray menu are in Russian for now.
+
+## Features
 
 - **Flag at the pointer.** Click into a text field and a small flag of the current layout
   appears next to the mouse pointer: the Russian tricolour, the US flag for English (US),
