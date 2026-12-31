@@ -1,6 +1,6 @@
 // Окно настроек, нарисованное вручную в стиле окна расстановки topbar: светлый (или тёмный,
 // как в Windows) фон, карточки со скруглением 8, Segoe UI, сетка 4, акцентный цвет Windows.
-// Изменения применяются и сохраняются сразу; закрыть — крестиком или Esc.
+// Правки живут в окне, пока не нажата «Сохранить»; закрыть без сохранения — крестиком или Esc.
 
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -9,7 +9,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -28,11 +30,15 @@ const CELL_H: i32 = 48;
 const CELL_GAP: i32 = 4;
 const Y_SIZE: i32 = PAD;
 const Y_SHOW: i32 = Y_SIZE + ROW_H + 8;
-const Y_POS_LABEL: i32 = Y_SHOW + ROW_H + 24;
+const Y_LANG: i32 = Y_SHOW + ROW_H + 8;
+const Y_POS_LABEL: i32 = Y_LANG + ROW_H + 24;
 const Y_GRID: i32 = Y_POS_LABEL + 28;
 const GRID_W: i32 = CELL_W * 3 + CELL_GAP * 2;
 const GRID_H: i32 = CELL_H * 3 + CELL_GAP * 2;
-const H: i32 = Y_GRID + GRID_H + PAD + 24;
+const Y_HINT: i32 = Y_GRID + GRID_H + 16; // подсказка или ошибка сохранения
+const Y_FOOT: i32 = Y_HINT + 20 + 12; // версия и кнопка «Сохранить»
+const SAVE_W: i32 = 120;
+const H: i32 = Y_FOOT + ROW_H + PAD;
 
 const TIMER_REPEAT: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -50,6 +56,9 @@ enum Hit {
     Plus(Field),
     Value(Field),
     Pos(usize),
+    /// Выпадающий список языка.
+    Lang,
+    Save,
 }
 
 struct State {
@@ -60,6 +69,16 @@ struct State {
     pressed: Hit,
     /// Поле, в которое сейчас вводят число с клавиатуры, и набранный текст.
     editing: Option<(Field, String)>,
+    /// Значения в окне: в работу и в файл уходят только по «Сохранить».
+    size: i32,
+    show: u32,
+    pos: usize,
+    /// Язык: Some(true) — русский, Some(false) — английский, None — как в Windows (пока не выбирали).
+    lang: Option<bool>,
+    /// Причина последней неудачной записи файла, показывается вместо подсказки.
+    error: Option<String>,
+    /// Значки окна (маленький и большой): окно их не освобождает, это делаем мы.
+    icons: [HICON; 2],
 }
 
 thread_local! {
@@ -77,10 +96,10 @@ fn field_y(f: Field) -> i32 {
     }
 }
 
-fn get(f: Field) -> i64 {
+fn get(st: &State, f: Field) -> i64 {
     match f {
-        Field::Size => SIZE.get() as i64,
-        Field::Show => SHOW_MS.get() as i64,
+        Field::Size => st.size as i64,
+        Field::Show => st.show as i64,
     }
 }
 
@@ -91,19 +110,107 @@ fn step(f: Field) -> i64 {
     }
 }
 
-fn set(f: Field, v: i64) {
+fn set(st: &mut State, f: Field, v: i64) {
     match f {
-        Field::Size => SIZE.set(v.clamp(SIZE_MIN as i64, SIZE_MAX as i64) as i32),
-        Field::Show => SHOW_MS.set(v.clamp(SHOW_MIN as i64, SHOW_MAX as i64) as u32),
+        Field::Size => st.size = v.clamp(SIZE_MIN as i64, SIZE_MAX as i64) as i32,
+        Field::Show => st.show = v.clamp(SHOW_MIN as i64, SHOW_MAX as i64) as u32,
     }
-    save_settings();
+}
+
+/// Есть что сохранять: значения в окне отличаются от рабочих, набрано число или прошлая запись не удалась.
+fn dirty(st: &State) -> bool {
+    st.size != SIZE.get()
+        || st.show != SHOW_MS.get()
+        || st.pos != POS_IDX.get()
+        || st.lang != crate::lang_setting()
+        || st.editing.as_ref().is_some_and(|(_, b)| !b.is_empty())
+        || st.error.is_some()
+}
+
+/// «Сохранить»: значения из окна — в работу и в файл; не записалось — причина в окне.
+fn save(st: &mut State) {
+    commit(st);
+    SIZE.set(st.size);
+    SHOW_MS.set(st.show);
+    POS_IDX.set(st.pos);
+    if st.lang != crate::lang_setting() {
+        crate::set_language(st.lang);
+        unsafe { SetWindowTextW(st.hwnd, wide(crate::tr("Signifer — настройки", "Signifer settings")).as_ptr()) };
+    }
+    st.error = save_settings().err().map(|e| {
+        let why = match e.kind() {
+            std::io::ErrorKind::PermissionDenied => crate::tr("нет прав на запись файла", "no permission to write the file").to_string(),
+            _ if e.to_string() == "APPDATA" => crate::tr("не задана папка APPDATA", "APPDATA is not set").to_string(),
+            _ => e.to_string(),
+        };
+        format!("{} {why}", crate::tr("Не удалось сохранить:", "Could not save:"))
+    });
+}
+
+fn lang_rect(dpi: u32) -> RECT {
+    lrect(stepper_x(), Y_LANG, STEP_W, ROW_H, dpi)
+}
+
+/// Язык, который показан в поле: выбранный в окне, а пока не выбирали — текущий.
+fn shown_lang(st: &State) -> bool {
+    st.lang.unwrap_or_else(|| crate::tr("ru", "en") == "ru")
+}
+
+/// Выпадающий список под полем языка; возвращает выбор или None, если закрыли мимо.
+unsafe fn lang_menu(hwnd: HWND, current: bool) -> Option<bool> {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let r = lang_rect(dpi);
+        let mut pt = POINT { x: r.left, y: r.bottom };
+        ClientToScreen(hwnd, &mut pt);
+        let menu = CreatePopupMenu();
+        for (id, ru, name) in [(1usize, true, "Русский"), (2, false, "English")] {
+            let flags = MF_STRING | if ru == current { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(menu, flags, id, wide(name).as_ptr());
+        }
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, pt.x, pt.y, 0, hwnd, null());
+        DestroyMenu(menu);
+        match cmd {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+}
+
+fn save_rect(dpi: u32) -> RECT {
+    lrect(W - PAD - SAVE_W, Y_FOOT, SAVE_W, ROW_H, dpi)
+}
+
+/// Текст из буфера обмена, если там есть текст.
+unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(13 /* CF_UNICODETEXT */);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
 }
 
 /// Число с единицей через узкий неразрывный пробел (U+202F).
 fn format(f: Field, v: i64) -> String {
     match f {
         Field::Size => format!("{v}\u{202F}px"),
-        Field::Show => format!("{v}\u{202F}мс"),
+        Field::Show => format!("{v}\u{202F}{}", crate::tr("мс", "ms")),
     }
 }
 
@@ -143,6 +250,12 @@ fn hit(x: i32, y: i32, dpi: u32) -> Hit {
         if inside(&cell_rect(i, dpi), x, y) {
             return Hit::Pos(i);
         }
+    }
+    if inside(&lang_rect(dpi), x, y) {
+        return Hit::Lang;
+    }
+    if inside(&save_rect(dpi), x, y) {
+        return Hit::Save;
     }
     Hit::None
 }
@@ -207,7 +320,7 @@ pub unsafe fn open() {
         RegisterClassW(&wc); // повторная регистрация вернёт ошибку — не страшно
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let hwnd = CreateWindowExW(
-            0, class.as_ptr(), wide("Signifer — настройки").as_ptr(), style,
+            0, class.as_ptr(), wide(crate::tr("Signifer — настройки", "Signifer settings")).as_ptr(), style,
             0, 0, 100, 100, null_mut(), null_mut(), hinst, null(),
         );
         if hwnd.is_null() {
@@ -220,7 +333,20 @@ pub unsafe fn open() {
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
         ST.with_borrow_mut(|s| {
-            *s = Some(State { hwnd, dark: !light, accent: accent(light), hover: Hit::None, pressed: Hit::None, editing: None })
+            *s = Some(State {
+                hwnd,
+                dark: !light,
+                accent: accent(light),
+                hover: Hit::None,
+                pressed: Hit::None,
+                editing: None,
+                size: SIZE.get(),
+                show: SHOW_MS.get(),
+                pos: POS_IDX.get(),
+                lang: crate::lang_setting(),
+                error: None,
+                icons: [small, big],
+            })
         });
         let dark: i32 = (!light) as i32;
         DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark as *const _ as _, 4);
@@ -242,6 +368,31 @@ pub unsafe fn open() {
     }
 }
 
+/// Сменилась тема или акцентный цвет Windows: перекрасить окно, заголовок и значки сразу.
+unsafe fn refresh_theme(hwnd: HWND) {
+    unsafe {
+        let light = apps_light();
+        let small = crate::make_icon(GetSystemMetrics(SM_CXSMICON), !light);
+        let big = crate::make_icon(GetSystemMetrics(SM_CXICON), crate::taskbar_dark());
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+        let old = ST.with_borrow_mut(|s| {
+            s.as_mut().map(|st| {
+                st.dark = !light;
+                st.accent = accent(light);
+                std::mem::replace(&mut st.icons, [small, big])
+            })
+        });
+        for i in old.into_iter().flatten() {
+            DestroyIcon(i);
+        }
+        let dark: i32 = (!light) as i32;
+        DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark as *const _ as _, 4);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
 // ---------- рисование ----------
 
 struct Palette {
@@ -252,6 +403,9 @@ struct Palette {
     border: COLORREF,
     text: COLORREF,
     dim: COLORREF,
+    error: COLORREF,
+    /// Надпись на кнопке акцентного цвета.
+    on_accent: COLORREF,
 }
 
 fn palette(dark: bool) -> Palette {
@@ -264,6 +418,8 @@ fn palette(dark: bool) -> Palette {
             border: rgb(0x3A, 0x3A, 0x3A),
             text: rgb(0xFF, 0xFF, 0xFF),
             dim: rgb(0xA0, 0xA0, 0xA0),
+            error: rgb(0xFF, 0x99, 0xA4),
+            on_accent: rgb(0x00, 0x00, 0x00),
         }
     } else {
         Palette {
@@ -274,6 +430,8 @@ fn palette(dark: bool) -> Palette {
             border: rgb(0xDC, 0xDC, 0xDC),
             text: rgb(0x1A, 0x1A, 0x1A),
             dim: rgb(0x60, 0x60, 0x60),
+            error: rgb(0xC4, 0x2B, 0x1C),
+            on_accent: rgb(0xFF, 0xFF, 0xFF),
         }
     }
 }
@@ -353,7 +511,7 @@ unsafe fn paint(hwnd: HWND) {
             let old_font = SelectObject(mem, normal);
 
             // Два числовых поля: подпись слева, справа — [−] значение [+].
-            for (f, label) in [(Field::Size, "Размер флажка"), (Field::Show, "Сколько показывать")] {
+            for (f, label) in [(Field::Size, crate::tr("Размер флажка", "Flag size")), (Field::Show, crate::tr("Сколько показывать", "Display time"))] {
                 let y = field_y(f);
                 SelectObject(mem, normal);
                 text(mem, label, &lrect(PAD, y, W - PAD * 2 - STEP_W, ROW_H, dpi), p.text, DT_LEFT);
@@ -375,18 +533,32 @@ unsafe fn paint(hwnd: HWND) {
                 SelectObject(mem, normal);
                 let value = match editing {
                     Some((_, buf)) => format!("{buf}|"),
-                    None => format(f, get(f)),
+                    None => format(f, get(st, f)),
                 };
                 text(mem, &value, &lrect(sx + BTN_W, y, STEP_W - 2 * BTN_W, ROW_H, dpi), p.text, DT_CENTER);
             }
 
+            // Язык: выпадающий список — поле с названием языка и стрелкой вниз.
+            SelectObject(mem, normal);
+            text(mem, crate::tr("Язык", "Language"), &lrect(PAD, Y_LANG, W - PAD * 2 - STEP_W, ROW_H, dpi), p.text, DT_LEFT);
+            let lr = lang_rect(dpi);
+            let fill = if st.pressed == Hit::Lang { p.card_pressed } else if st.hover == Hit::Lang { p.card_hover } else { p.card };
+            round_rect(mem, &lr, fill, p.border, 1, radius);
+            let name = if shown_lang(st) { "Русский" } else { "English" };
+            text(mem, name, &RECT { left: lr.left + s_(12), ..lr }, p.text, DT_LEFT);
+            let chevron = CreateFontW(-s_(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe MDL2 Assets").as_ptr());
+            SelectObject(mem, chevron);
+            text(mem, "\u{E70D}", &RECT { right: lr.right - s_(12), ..lr }, p.dim, DT_RIGHT);
+            SelectObject(mem, normal);
+            DeleteObject(chevron);
+
             // Схема расположения: в центре курсор мыши, вокруг 8 мест для флажка.
             SelectObject(mem, semibold);
-            text(mem, "Где показывать флажок", &lrect(PAD, Y_POS_LABEL, W - PAD * 2, 20, dpi), p.text, DT_LEFT);
+            text(mem, crate::tr("Где показывать флажок", "Flag position"), &lrect(PAD, Y_POS_LABEL, W - PAD * 2, 20, dpi), p.text, DT_LEFT);
             let lang = (GetKeyboardLayout(0) as usize & 0xffff) as u16;
             for i in 0..POSITIONS.len() {
                 let r = cell_rect(i, dpi);
-                let selected = POS_IDX.get() == i;
+                let selected = st.pos == i;
                 let fill = if st.pressed == Hit::Pos(i) { p.card_pressed } else if st.hover == Hit::Pos(i) { p.card_hover } else { p.card };
                 if selected {
                     round_rect(mem, &r, fill, st.accent, s_(2), radius);
@@ -413,9 +585,29 @@ unsafe fn paint(hwnd: HWND) {
             let center = lrect(gx + CELL_W + CELL_GAP, Y_GRID + CELL_H + CELL_GAP, CELL_W, CELL_H, dpi);
             draw_pointer(mem, (center.left + center.right) / 2, (center.top + center.bottom) / 2, dpi, p.text, p.bg);
 
-            // Подсказка внизу.
+            // Подсказка или причина, по которой не удалось сохранить.
             SelectObject(mem, normal);
-            text(mem, "Изменения сохраняются сразу. Esc — закрыть.", &lrect(PAD, H - PAD - 20, W - PAD * 2, 20, dpi), p.dim, DT_LEFT);
+            let hint = lrect(PAD, Y_HINT, W - PAD * 2, 20, dpi);
+            match &st.error {
+                Some(e) => text(mem, e, &hint, p.error, DT_LEFT | DT_END_ELLIPSIS),
+                None => text(mem, crate::tr("Esc — закрыть без сохранения.", "Esc closes without saving."), &hint, p.dim, DT_LEFT),
+            }
+
+            // Внизу: версия слева, «Сохранить» справа (неактивна, пока сохранять нечего).
+            let version = format!("{} {}", crate::tr("Версия", "Version"), env!("CARGO_PKG_VERSION"));
+            text(mem, &version, &lrect(PAD, Y_FOOT, W - PAD * 3 - SAVE_W, ROW_H, dpi), p.dim, DT_LEFT);
+            let br = save_rect(dpi);
+            if dirty(st) {
+                let fill = if st.pressed == Hit::Save { p.card_pressed } else { st.accent };
+                let label = if st.pressed == Hit::Save { p.text } else { p.on_accent };
+                round_rect(mem, &br, fill, fill, 1, radius);
+                SelectObject(mem, semibold);
+                text(mem, crate::tr("Сохранить", "Save"), &br, label, DT_CENTER);
+            } else {
+                round_rect(mem, &br, p.card, p.border, 1, radius);
+                SelectObject(mem, semibold);
+                text(mem, crate::tr("Сохранить", "Save"), &br, p.dim, DT_CENTER);
+            }
 
             SelectObject(mem, old_font);
             DeleteObject(normal);
@@ -436,7 +628,7 @@ unsafe fn paint(hwnd: HWND) {
 fn commit(st: &mut State) {
     if let Some((f, buf)) = st.editing.take() {
         if let Ok(v) = buf.parse::<i64>() {
-            set(f, v);
+            set(st, f, v);
         }
     }
 }
@@ -445,11 +637,11 @@ fn press(st: &mut State, h: Hit) {
     match h {
         Hit::Minus(f) => {
             commit(st);
-            set(f, get(f) - step(f));
+            set(st, f, get(st, f) - step(f));
         }
         Hit::Plus(f) => {
             commit(st);
-            set(f, get(f) + step(f));
+            set(st, f, get(st, f) + step(f));
         }
         Hit::Value(f) => {
             if st.editing.as_ref().map(|e| e.0) != Some(f) {
@@ -459,8 +651,14 @@ fn press(st: &mut State, h: Hit) {
         }
         Hit::Pos(i) => {
             commit(st);
-            POS_IDX.set(i);
-            save_settings();
+            st.pos = i;
+        }
+        // Список открывается в обработчике щелчка, вне заимствования состояния.
+        Hit::Lang => commit(st),
+        Hit::Save => {
+            if dirty(st) {
+                save(st);
+            }
         }
         Hit::None => commit(st),
     }
@@ -525,6 +723,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     st.pressed = h;
                     press(st, h);
                 });
+                // Выпадающий список языка: меню модальное, поэтому вне `with`.
+                if h == Hit::Lang {
+                    let current = ST.with_borrow(|s| s.as_ref().map(shown_lang)).unwrap_or(true);
+                    let choice = lang_menu(hwnd, current);
+                    with(&mut |st| {
+                        st.pressed = Hit::None;
+                        if let Some(ru) = choice {
+                            st.lang = Some(ru);
+                        }
+                    });
+                }
                 // Зажатые − и + повторяют шаг.
                 if matches!(h, Hit::Minus(_) | Hit::Plus(_)) {
                     SetCapture(hwnd);
@@ -556,19 +765,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Hit::Minus(f) | Hit::Plus(f) | Hit::Value(f) = hit(pt.x, pt.y, dpi) {
                     with(&mut |st| {
                         commit(st);
-                        set(f, get(f) + step(f) * delta.signum() as i64);
+                        set(st, f, get(st, f) + step(f) * delta.signum() as i64);
                     });
                 }
                 0
             }
             WM_CHAR => {
                 let ch = wp as u32;
+                // Ctrl+V: вставка принимается, только если в буфере одни цифры и в поле их будет не больше 5.
+                let clip = if ch == 0x16 { clipboard_text(hwnd) } else { None };
                 with(&mut |st| {
                     if let Some((_, buf)) = st.editing.as_mut() {
                         match ch {
                             0x30..=0x39 if buf.len() < 5 => buf.push(char::from_u32(ch).unwrap_or('0')),
                             0x08 => {
                                 buf.pop();
+                            }
+                            0x16 => {
+                                if let Some(t) = clip.as_deref().map(str::trim) {
+                                    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) && buf.len() + t.len() <= 5 {
+                                        buf.push_str(t);
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -590,8 +808,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if let Some((f, _)) = st.editing.as_ref().map(|e| (e.0, ())) {
                             commit(st);
                             let d = if vk == VK_UP { 1 } else { -1 };
-                            set(f, get(f) + step(f) * d);
-                            st.editing = Some((f, String::new()));
+                            set(st, f, get(st, f) + step(f) * d);
+                            // Ввод продолжается с новым значением — его видно в поле.
+                            st.editing = Some((f, get(st, f).to_string()));
                         }
                     }
                     _ => {}
@@ -610,13 +829,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(&mut |st| commit(st));
                 0
             }
+            WM_SETTINGCHANGE | 0x0320 /* WM_DWMCOLORIZATIONCOLORCHANGED */ => {
+                refresh_theme(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_DESTROY => {
-                ST.with_borrow_mut(|s| {
-                    if let Some(st) = s.as_mut() {
-                        commit(st);
-                    }
-                    *s = None;
-                });
+                // Несохранённое пропадает вместе с окном.
+                let icons = ST.with_borrow_mut(|s| s.take().map(|st| st.icons));
+                for i in icons.into_iter().flatten() {
+                    DestroyIcon(i);
+                }
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

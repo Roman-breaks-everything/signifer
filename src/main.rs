@@ -6,10 +6,10 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Globalization::LCIDToLocaleName;
+use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -57,6 +57,58 @@ const ID_SETTINGS: usize = 2;
 static FLAG_WND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static FLAG_VISIBLE: AtomicBool = AtomicBool::new(false);
 static IBEAM: AtomicUsize = AtomicUsize::new(0);
+/// Надписи по-русски, если интерфейс Windows русский; иначе по-английски.
+static RUSSIAN_UI: AtomicBool = AtomicBool::new(false);
+
+/// Язык, выбранный в настройках: 0 — не выбран (как в Windows), 1 — русский, 2 — английский.
+static LANG_SETTING: AtomicU8 = AtomicU8::new(0);
+
+/// Выбранный в настройках язык: Some(true) — русский, Some(false) — английский, None — как в Windows.
+pub(crate) fn lang_setting() -> Option<bool> {
+    match LANG_SETTING.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Язык надписей: переменная SIGNIFER_LANG (ru или en) для проверки, иначе выбранный в настройках,
+/// иначе язык интерфейса Windows.
+fn init_ui_language() {
+    let ru = match std::env::var("SIGNIFER_LANG").as_deref() {
+        Ok("ru") => true,
+        Ok("en") => false,
+        _ => lang_setting().unwrap_or_else(|| (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x19),
+    };
+    RUSSIAN_UI.store(ru, Ordering::Relaxed);
+}
+
+/// Сменить язык из окна настроек: надписи и подсказка значка в трее — сразу.
+pub(crate) fn set_language(lang: Option<bool>) {
+    LANG_SETTING.store(match lang { Some(true) => 1, Some(false) => 2, None => 0 }, Ordering::Relaxed);
+    init_ui_language();
+    unsafe {
+        let tray = FindWindowW(wide("signifer-tray").as_ptr(), null());
+        if !tray.is_null() {
+            let mut nid = tray_data(tray);
+            nid.uFlags = NIF_TIP;
+            set_tip(&mut nid);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+}
+
+/// Подсказка значка в трее: название, версия и что делает.
+fn set_tip(nid: &mut NOTIFYICONDATAW) {
+    let tip: Vec<u16> = format!("Signifer {} — {}", env!("CARGO_PKG_VERSION"), tr("флажок раскладки", "keyboard layout flag")).encode_utf16().collect();
+    nid.szTip = [0; 128];
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+}
+
+/// Надпись на языке интерфейса.
+pub(crate) fn tr(ru: &'static str, en: &'static str) -> &'static str {
+    if RUSSIAN_UI.load(Ordering::Relaxed) { ru } else { en }
+}
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -95,14 +147,19 @@ fn settings_path() -> Option<std::path::PathBuf> {
 
 fn load_settings() {
     let Some(p) = settings_path() else { return };
-    let Ok(text) = std::fs::read_to_string(p) else { return };
+    let Ok(bytes) = std::fs::read(p) else { return };
+    // Файл могли пересохранить Блокнотом: с меткой BOM или в ANSI. Ключи и значения — ASCII,
+    // поэтому байты не в UTF-8 (русские комментарии в ANSI) не мешают прочитать остальное.
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
         match k.trim() {
             "size" => {
-                if let Ok(n) = v.parse::<i32>() {
-                    SIZE.set(n.clamp(SIZE_MIN, SIZE_MAX));
+                // Отрицательное, дробное и не влезающее в число пропускается (решение Романа).
+                if let Ok(n) = v.parse::<u32>() {
+                    SIZE.set(n.min(SIZE_MAX as u32).max(SIZE_MIN as u32) as i32);
                 }
             }
             "show_ms" => {
@@ -115,17 +172,25 @@ fn load_settings() {
                     POS_IDX.set(i);
                 }
             }
+            "language" => match v {
+                "ru" => LANG_SETTING.store(1, Ordering::Relaxed),
+                "en" => LANG_SETTING.store(2, Ordering::Relaxed),
+                _ => {}
+            },
             _ => {}
         }
     }
 }
 
-fn save_settings() {
-    let Some(p) = settings_path() else { return };
+/// Записать настройки в файл. Ошибка — с причиной, её показывает окно настроек.
+fn save_settings() -> std::io::Result<()> {
+    let Some(p) = settings_path() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA"));
+    };
     if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let text = format!(
+    let mut text = format!(
         "# высота флажка в пикселях при 100 % масштаба ({SIZE_MIN}–{SIZE_MAX}), ширина в 1,5 раза больше\nsize={}\n\
          # сколько флажок на экране, мс ({SHOW_MIN}–{SHOW_MAX})\nshow_ms={}\n\
          # где флажок относительно курсора мыши: top-left, top, top-right, left, right, bottom-left, bottom, bottom-right\nposition={}\n",
@@ -133,7 +198,10 @@ fn save_settings() {
         SHOW_MS.get(),
         POSITIONS[POS_IDX.get()].2
     );
-    let _ = std::fs::write(p, text);
+    if let Some(ru) = lang_setting() {
+        text.push_str(&format!("# язык надписей: ru или en; без строки — как в Windows\nlanguage={}\n", if ru { "ru" } else { "en" }));
+    }
+    std::fs::write(p, text)
 }
 
 // ---------- рисование ----------
@@ -194,6 +262,22 @@ unsafe fn draw_flag(hdc: HDC, w: i32, h: i32, lang: u16) {
                 DeleteObject(font);
             }
         }
+    }
+}
+
+/// Тонкая серая рамка по скруглённому краю флажка: белая полоса не сливается со светлым фоном,
+/// флаг не теряется на тёмном. Толщина — 1 px при 100 % масштаба, скругление как у области окна.
+unsafe fn draw_flag_frame(hdc: HDC, w: i32, h: i32, dpi: i32) {
+    unsafe {
+        let bw = ((dpi + 48) / 96).max(1);
+        let r = (h / 4).max(2);
+        let pen = CreatePen(PS_INSIDEFRAME, bw, rgb(128, 128, 128));
+        let old_pen = SelectObject(hdc, pen);
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(hdc, 0, 0, w, h, r, r);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
     }
 }
 
@@ -369,6 +453,11 @@ unsafe extern "system" fn flag_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 0
             }
             WM_CANCEL => {
+                // В журнал — строка на отпускание кнопки с причиной отмены (1 — двойной, 2 — протяжка, 3 — Shift).
+                let why = match wp { 1 => "double", 2 => "drag", 3 => "shift", _ => "" };
+                if !why.is_empty() {
+                    debug_log(&format!("cancel={why} show=false"));
+                }
                 KillTimer(hwnd, TIMER_CHECK);
                 KillTimer(hwnd, TIMER_HIDE);
                 FLAG_VISIBLE.store(false, Ordering::Relaxed);
@@ -405,6 +494,7 @@ unsafe extern "system" fn flag_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let mut rc: RECT = zeroed();
                 GetClientRect(hwnd, &mut rc);
                 draw_flag(hdc, rc.right, rc.bottom, LANG.get());
+                draw_flag_frame(hdc, rc.right, rc.bottom, GetDpiForWindow(hwnd) as i32);
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -431,8 +521,7 @@ unsafe fn tray_add(hwnd: HWND) {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = make_icon(GetSystemMetrics(SM_CXSMICON), taskbar_dark());
-        let tip: Vec<u16> = "Signifer — флажок раскладки".encode_utf16().collect();
-        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        set_tip(&mut nid);
         Shell_NotifyIconW(NIM_ADD, &nid);
         DestroyIcon(nid.hIcon);
     }
@@ -441,9 +530,9 @@ unsafe fn tray_add(hwnd: HWND) {
 unsafe fn tray_menu(hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("Настройки").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide(tr("Настройки", "Settings")).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Выход").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, wide(tr("Выход", "Exit")).as_ptr());
         SetMenuDefaultItem(menu, ID_SETTINGS as u32, 0);
 
         let mut pt: POINT = zeroed();
@@ -539,7 +628,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                         || (info.pt.y - down.y).abs() > GetSystemMetrics(SM_CYDRAG);
                     let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
                     if n >= 2 || dragged || shift {
-                        PostMessageW(flag, WM_CANCEL, 0, 0);
+                        let why = if n >= 2 { 1 } else if dragged { 2 } else { 3 };
+                        PostMessageW(flag, WM_CANCEL, why, 0);
                         return CallNextHookEx(null_mut(), code, wp, lp);
                     }
                     let mut ci: CURSORINFO = zeroed();
@@ -596,6 +686,7 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         windows_sys::Win32::System::Com::CoInitializeEx(null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
         load_settings();
+        init_ui_language();
         let hinst = GetModuleHandleW(null());
         IBEAM.store(LoadCursorW(null_mut(), IDC_IBEAM) as usize, Ordering::Relaxed);
 
